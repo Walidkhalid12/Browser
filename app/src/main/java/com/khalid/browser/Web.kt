@@ -142,6 +142,7 @@ private fun createWebView(ctx0: Context, st: BrowserState, tab: Tab): WebView {
             if (tab.popupFresh && url != POPUP_URL && url != "about:blank") {
                 if (popupIsAd(tab, url)) { view.stopLoading(); closeAdPopup(st, tab); return }
             }
+            Translator.pageStarted(tab)
             val newHost = hostOf(url)
             if (newHost != tab.pageHost) {
                 tab.pageHost = newHost
@@ -188,6 +189,7 @@ private fun createWebView(ctx0: Context, st: BrowserState, tab: Tab): WebView {
             st.saveTabs()
             tab.refresher?.isRefreshing = false
             scheduleSample(tab, 120); scheduleSample(tab, 700)
+            Translator.pageFinished(st, tab, view)
         }
         override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
             tab.url = url
@@ -402,6 +404,11 @@ class PageBridge(private val st: BrowserState, private val tab: Tab) {
     }
     @android.webkit.JavascriptInterface fun shields(host: String?): Boolean =
         tab.blocking && st.site.shields(host.orEmpty().removePrefix("www."))
+
+    /** 2.2.0: page text to translate, [[id, text], ...]. */
+    @android.webkit.JavascriptInterface fun trText(gen: Int, json: String?) {
+        Translator.texts(tab, gen, json ?: return)
+    }
 
     // ---- 1.0.4: ad blocker ----
     /** Element-hiding CSS for the start of a page on [host] (this site's rules + the always-on generic ones). */

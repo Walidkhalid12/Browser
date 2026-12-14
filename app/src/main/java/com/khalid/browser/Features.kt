@@ -7,7 +7,8 @@ import android.os.Parcel
 import java.net.URLEncoder
 import java.util.Locale
 
-const val APP_VERSION = "2.0.1"
+/** 2.2.0: read from the build itself, so the app always knows which version is installed. */
+val APP_VERSION: String = BuildConfig.VERSION_NAME
 
 // =====================================================================
 // Search shortcuts: "@yt cats" searches YouTube, "@w", "@gh", "@maps", "@x"

@@ -105,6 +105,7 @@ fun PageView(st: BrowserState, tab: Tab) {
         }
         if (st.pip) Unit
         else if (st.finding) TintedFindBar(st, tab, bottom, Modifier.align(Alignment.BottomCenter).imePadding())
+        else if (Translator.barTab == tab.id) TintedTranslateBar(st, tab, bottom, Modifier.align(Alignment.BottomCenter))
         else {
             TintedPageBar(st, tab, bottom, Modifier.align(Alignment.BottomCenter))
             // While the bar is hidden, a tap or an upward swipe along the bottom edge brings it back.
@@ -126,6 +127,11 @@ fun PageView(st: BrowserState, tab: Tab) {
 @Composable
 private fun TintedPageBar(st: BrowserState, tab: Tab, color: androidx.compose.runtime.State<Color>, modifier: Modifier) {
     PageBar(st, tab, color.value, modifier)
+}
+
+@Composable
+private fun TintedTranslateBar(st: BrowserState, tab: Tab, color: androidx.compose.runtime.State<Color>, modifier: Modifier) {
+    TranslateBar(st, tab, inkFor(color.value), modifier)
 }
 
 @Composable

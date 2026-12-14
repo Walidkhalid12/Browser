@@ -163,6 +163,8 @@ class Tab(val id: Int, url: String, title: String, val private: Boolean, val uid
     var saved: android.os.Bundle? = null
     var lastUsed: Long = System.currentTimeMillis()
     var desktop by mutableStateOf(false)
+    /** 2.2.0: page translation state. */
+    val tr = TrTab()
     /** Bumped when the WebView must be rebuilt (renderer crash). */
     var gen by mutableIntStateOf(0)
     /** The page's own colours, read from its top and bottom edges (null until known). */

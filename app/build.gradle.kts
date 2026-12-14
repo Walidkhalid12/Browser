@@ -20,8 +20,8 @@ android {
         applicationId = "com.khalid.browser"
         minSdk = 26
         targetSdk = 36
-        versionCode = 31
-        versionName = "2.1.0"
+        versionCode = 32
+        versionName = "2.2.0"
     }
     signingConfigs {
         if (keystoreProps.getProperty("storeFile") != null) {
@@ -45,7 +45,7 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; buildConfig = true }
     testOptions { unitTests { isIncludeAndroidResources = true; all { it.maxHeapSize = "3g"; it.systemProperty("filters.dir", (project.findProperty("filtersDir") ?: "").toString()); it.systemProperty("live.github", (project.findProperty("liveGithub") ?: "").toString()) } } }
     lint { checkReleaseBuilds = false; abortOnError = false }
     packaging { resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" } }

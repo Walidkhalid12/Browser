@@ -106,8 +106,9 @@ fun openReader(st: BrowserState, tab: Tab) {
 
 fun translatePage(st: BrowserState, tab: Tab) {
     if (tab.blank) return
-    if (tab.host.contains("translate.goog") || tab.host.startsWith("translate.google")) { st.notify("Already translated"); return }
-    st.open(translateUrl(tab.url))
+    // 2.2.0: translated in place, with Browser's own translate bar (no more Google's proxy page)
+    st.screen = Screen.Home
+    Translator.open(st, tab)
 }
 
 // ---------------- reader ----------------
