@@ -30,6 +30,9 @@ class DlEngineTest {
         @Volatile var ranges = true
         @Volatile var delayPer64k = 0L
         @Volatile var maxConns = 100
+        /** 2.1.0: the first connection that reaches this byte hangs (like a stuck line near the end of a file). */
+        @Volatile var stallAt = -1L
+        val stalled = java.util.concurrent.atomic.AtomicBoolean()
         val requests = AtomicInteger()
         val rangedRequests = AtomicInteger()
         val sent = AtomicLong()
@@ -101,6 +104,7 @@ class DlEngineTest {
                     var at = start
                     while (at <= end) {
                         val n = minOf(65536L, end - at + 1).toInt()
+                        if (stallAt in at until at + n && stalled.compareAndSet(false, true)) Thread.sleep(25_000)
                         out.write(d, at.toInt(), n); out.flush()
                         sent.addAndGet(n.toLong()); at += n
                         if (delayPer64k > 0) Thread.sleep(delayPer64k)
@@ -127,8 +131,8 @@ class DlEngineTest {
             assertTrue("total=$total n=$n", DlMath.covers(p, total))
             assertEquals(total, p.sumOf { it.end - it.start + 1 })
         }
-        assertEquals(1, DlMath.conns(500_000)); assertEquals(2, DlMath.conns(5 * DlMath.MB))
-        assertEquals(4, DlMath.conns(20 * DlMath.MB)); assertEquals(6, DlMath.conns(500 * DlMath.MB)); assertEquals(1, DlMath.conns(-1))
+        assertEquals(1, DlMath.conns(500_000)); assertEquals(2, DlMath.conns(3 * DlMath.MB)); assertEquals(4, DlMath.conns(5 * DlMath.MB))
+        assertEquals(8, DlMath.conns(20 * DlMath.MB)); assertEquals(16, DlMath.conns(500 * DlMath.MB)); assertEquals(1, DlMath.conns(-1))
     }
 
     @Test fun contentRangeAndSplitMath() {
@@ -141,7 +145,7 @@ class DlEngineTest {
         // the two halves meet exactly, nothing lost, nothing twice
         assertEquals(s.end + 1, n.start); assertEquals(10 * DlMath.MB - 1, n.end)
         assertTrue(DlMath.covers(listOf(Seg(0, s.end, 0), n), 10 * DlMath.MB))
-        assertNull(DlMath.split(Seg(0, DlMath.MB, 0))) // too small to be worth it
+        assertNull(DlMath.split(Seg(0, 256 * 1024L, 0))) // too small to be worth it
         assertEquals(2000, DlMath.backoffMs(0)); assertEquals(4000, DlMath.backoffMs(1)); assertEquals(60_000, DlMath.backoffMs(9))
     }
 
@@ -157,7 +161,7 @@ class DlEngineTest {
         // no data wasted: the server sent about the file's size, not more
         // (what is counted is what the server pushed into the socket, so a little read-ahead from the split ranges shows up)
         println("big file: sent ${srv.sent.get()} for ${srv.data.size}, peak ${srv.peak.get()} connections, ${srv.requests.get()} requests")
-        assertTrue("sent ${srv.sent.get()}", srv.sent.get() <= srv.data.size * 105L / 100)
+        assertTrue("sent ${srv.sent.get()}", srv.sent.get() <= srv.data.size * 108L / 100) // 2.1.0: up to 16 connections, each with its socket buffer
         // the page's identity goes with every request
         srv.lastHeaders.forEach { h ->
             assertEquals("BrowserTest/1.0", h["user-agent"]); assertEquals("https://page.example/", h["referer"])
@@ -236,6 +240,19 @@ class DlEngineTest {
         val t2 = task(); val p2 = File(tmp.root, "g.part")
         assertTrue(DlRun(t2, p2).execute() is DlRun.End.Done)
         assertEquals(0, p2.length())
+    }
+
+    /** 2.1.0: a connection that hangs near the end is cut and replaced, instead of the file crawling to 100%. */
+    @Test fun stuckConnectionNearTheEndIsReplaced() {
+        srv.data = bytes(40 * 1024 * 1024, 11)
+        srv.stallAt = srv.data.size - 300_000L
+        val part = File(tmp.root, "stall.part")
+        val t0 = System.nanoTime()
+        val end = DlRun(task(), part).execute()
+        val secs = (System.nanoTime() - t0) / 1e9
+        assertTrue("$end", end is DlRun.End.Done)
+        assertArrayEquals(srv.data, part.readBytes())
+        assertTrue("took $secs s", secs < 15)
     }
 
     @Test fun missingFileFails() {

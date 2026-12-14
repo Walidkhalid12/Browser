@@ -42,6 +42,12 @@ class Seg(val start: Long, end: Long, pos: Long) {
     @Volatile var end = end
     @Volatile var pos = pos
     @Volatile var busy = false
+    /** 2.1.0: the connection reading this range now, so a stalled one can be cut and replaced. */
+    @Volatile var conn: HttpURLConnection? = null
+    /** 2.1.0: when this range last received bytes (System.nanoTime), and its own smoothed speed in bytes/s. */
+    @Volatile var moved = 0L
+    @Volatile var rate = 0.0
+    @Volatile var mark = 0L
     val left: Long get() = if (end == Long.MAX_VALUE) Long.MAX_VALUE else (end - pos + 1).coerceAtLeast(0)
     val finished: Boolean get() = end != Long.MAX_VALUE && pos > end
     val got: Long get() = pos - start
@@ -50,16 +56,21 @@ class Seg(val start: Long, end: Long, pos: Long) {
 /** Range math, kept apart so it can be tested on its own. */
 object DlMath {
     const val MB = 1024L * 1024L
-    const val MAX_CONN = 6
-    /** A busy range is only split when it has at least this much left (smaller splits waste more than they win). */
-    const val MIN_STEAL = 2 * MB
+    /** 2.1.0: up to 16 connections per file (was 6), so one file can fill a fast line. */
+    const val MAX_CONN = 16
+    /** A busy range is only split when it has at least this much left. 2.1.0: 512 KB (was 2 MB), so the last
+     *  part of a file keeps being shared between connections instead of crawling on one. */
+    const val MIN_STEAL = 512 * 1024L
+    /** 2.1.0: a connection that brings no bytes for this long is cut and the range is taken up again on a fresh one. */
+    const val STALL_NS = 6_000_000_000L
 
-    /** How many connections a file of this size gets: small files one, big files up to six. */
+    /** How many connections a file of this size gets: small files one, big files up to sixteen. */
     fun conns(bytes: Long): Int = when {
         bytes < 0 -> 1
-        bytes < 2 * MB -> 1
-        bytes < 8 * MB -> 2
-        bytes < 32 * MB -> 4
+        bytes < 1 * MB -> 1
+        bytes < 4 * MB -> 2
+        bytes < 16 * MB -> 4
+        bytes < 64 * MB -> 8
         else -> MAX_CONN
     }
 
@@ -91,7 +102,7 @@ object DlMath {
      * Work stealing: takes the second half of a busy range for an idle connection.
      * The busy one keeps at least [keep] bytes so the data already in its buffer is not thrown away.
      */
-    fun split(seg: Seg, minLeft: Long = MIN_STEAL, keep: Long = 512 * 1024L): Seg? = synchronized(seg) {
+    fun split(seg: Seg, minLeft: Long = MIN_STEAL, keep: Long = 256 * 1024L): Seg? = synchronized(seg) {
         if (seg.end == Long.MAX_VALUE) return null
         val left = seg.left
         if (left < minLeft) return null
@@ -140,6 +151,8 @@ class DlTask(
     @Volatile var conns = 0
     @Volatile var wasActive = false
     @Volatile var retryNow = false
+    /** 2.1.0: written straight into its place in Downloads (no copy at the end). */
+    @Volatile var direct = false
 
     val done: Long get() = if (status == DlState.DONE && total >= 0) total else segs.sumOf { it.got }
     /** Can this download continue from where it stopped? Unknown until the site answered once. */
@@ -149,7 +162,7 @@ class DlTask(
         put("id", id); put("url", url); put("name", name); put("mime", mime); put("ua", ua); put("cookie", cookie)
         put("ref", referer); put("created", created); put("status", status); put("reason", reason); put("total", total)
         put("etag", etag); put("lastMod", lastMod); put("ranges", ranges); put("probed", probed); put("finalUrl", finalUrl)
-        put("uri", uri); put("path", path); put("finished", finished); put("note", note); put("restarts", restarts)
+        put("uri", uri); put("path", path); put("finished", finished); put("note", note); put("restarts", restarts); put("direct", direct)
         val a = JSONArray()
         (saved ?: segs.map { longArrayOf(it.start, it.end, it.pos) }).forEach { s -> a.put(JSONArray().put(s[0]).put(s[1]).put(s[2])) }
         put("segs", a)
@@ -163,7 +176,7 @@ class DlTask(
             status = o.optInt("status", DlState.PAUSED); reason = o.optInt("reason"); total = o.optLong("total", -1)
             etag = o.optString("etag"); lastMod = o.optString("lastMod"); ranges = o.optBoolean("ranges")
             probed = o.optBoolean("probed"); finalUrl = o.optString("finalUrl"); uri = o.optString("uri")
-            path = o.optString("path"); finished = o.optLong("finished"); note = o.optString("note"); restarts = o.optInt("restarts")
+            path = o.optString("path"); finished = o.optLong("finished"); note = o.optString("note"); restarts = o.optInt("restarts"); direct = o.optBoolean("direct")
             o.optJSONArray("segs")?.let { a -> for (i in 0 until a.length()) a.getJSONArray(i).let { s -> segs.add(Seg(s.getLong(0), s.getLong(1), s.getLong(2))) } }
         }
 
@@ -196,6 +209,8 @@ class DlRun(
     maxConn: Int = DlMath.MAX_CONN,
     private val onTick: () -> Unit = {},
     private val onSave: () -> Unit = {},
+    /** 2.1.0: where the bytes go. By default the .part file; the app passes the final file in Downloads. */
+    private val sink: () -> FileChannel = { part.parentFile?.mkdirs(); RandomAccessFile(part, "rw").channel },
 ) {
     sealed class End {
         object Done : End()
@@ -223,21 +238,20 @@ class DlRun(
     }
 
     fun execute(): End {
-        part.parentFile?.mkdirs()
         return try {
-            RandomAccessFile(part, "rw").use { raf -> ch = raf.channel; loop(raf) }
+            sink().use { c -> ch = c; loop() }
         } catch (e: IOException) {
             if (stop) End.Stopped else if (isDiskFull(e)) End.Failed(DlWhy.DISK_FULL) else End.Failed(DlWhy.CANT_SAVE)
         } finally { t.speed = 0.0; t.conns = 0 }
     }
 
-    private fun loop(raf: RandomAccessFile): End {
+    private fun loop(): End {
         while (true) {
             if (stop) return stopped()
             var first: HttpURLConnection? = null
             if (!t.probed || t.segs.isEmpty() || !t.ranges) {
                 if (t.probed && !t.ranges && t.segs.sumOf { it.got } > 0) { t.note = "This site can't resume, so it started over"; t.restarts++ }
-                raf.setLength(0); t.segs.clear(); t.saved = null
+                ch.truncate(0); t.segs.clear(); t.saved = null
                 val c = try { connect(t.url, "bytes=0-", null) } catch (e: IOException) { return if (stop) stopped() else End.Retry(e.message ?: "no connection") }
                 val code = try { c.responseCode } catch (e: IOException) { drop(c); return if (stop) stopped() else End.Retry(e.message ?: "") }
                 when (code) {
@@ -283,7 +297,7 @@ class DlRun(
         val left = t.segs.filter { !it.finished }.sumOf { if (it.left == Long.MAX_VALUE) Long.MAX_VALUE / 8 else it.left }
         val n = if (!t.ranges || t.total < 0) 1 else minOf(limit, DlMath.conns(left)).coerceAtLeast(1)
         if (t.segs.all { it.finished }) return finish()
-        val workers = (0 until n).map { i -> Thread({ worker(if (i == 0) first else null) }, "dl-${t.id}-$i").apply { start() } }
+        val workers = (0 until n).map { i -> Thread({ worker(if (i == 0) first else null) }, "dl-${t.id}-$i").apply { priority = Thread.NORM_PRIORITY; start() } }
         var lastTick = System.nanoTime(); var lastSave = lastTick; var lastBytes = 0L
         while (workers.any { it.isAlive }) {
             workers.firstOrNull { it.isAlive }?.join(200)
@@ -295,6 +309,7 @@ class DlRun(
                 t.speed = if (t.speed <= 0.0) inst else t.speed * 0.75 + inst * 0.25
                 t.conns = live.get()
                 lastBytes = b; lastTick = now
+                watch(now)
                 onTick()
             }
             if (now - lastSave >= 3_000_000_000L) { save(); lastSave = now }
@@ -305,6 +320,25 @@ class DlRun(
         if (fatal != 0) return End.Failed(fatal)
         if (!t.segs.all { it.finished }) return End.Retry(lastErr.ifBlank { "connection lost" })
         return finish()
+    }
+
+    /**
+     * 2.1.0: keeps every connection honest. Each range gets its own speed; a connection that stopped bringing
+     * bytes (common near the end of a file, when a server or route stalls) is cut, and its range is picked up
+     * again at once by a fresh connection instead of waiting 30 seconds for a timeout.
+     */
+    private fun watch(now: Long) {
+        t.segs.forEach { s ->
+            if (!s.busy || s.finished) { s.rate = 0.0; s.mark = s.pos; return@forEach }
+            val got = (s.pos - s.mark).coerceAtLeast(0); s.mark = s.pos
+            s.rate = if (s.rate <= 0.0) got * 2.0 else s.rate * 0.6 + got * 2.0 * 0.4
+            val c = s.conn
+            if (c != null && s.moved > 0 && now - s.moved > DlMath.STALL_NS) {
+                s.moved = now
+                // cut it off this thread: closing a stuck socket can block on some systems
+                Thread { runCatching { c.disconnect() } }.apply { isDaemon = true; start() }
+            }
+        }
     }
 
     /** Last check: every byte arrived once and the file is exactly the size the site said. */
@@ -330,7 +364,9 @@ class DlRun(
     private fun claim(): Seg? = synchronized(t) {
         t.segs.firstOrNull { !it.busy && !it.finished }?.let { it.busy = true; return it }
         if (!t.ranges || t.total < 0) return null
-        val victim = t.segs.filter { it.busy && !it.finished }.maxByOrNull { it.left } ?: return null
+        // 2.1.0: help the range that will take longest to finish (its size over its own speed), not just the biggest
+        val victim = t.segs.filter { it.busy && !it.finished && it.left >= DlMath.MIN_STEAL }
+            .maxByOrNull { it.left / (it.rate + 64 * 1024.0) } ?: return null
         val s = DlMath.split(victim) ?: return null
         s.busy = true
         t.segs.add(s)
@@ -343,7 +379,10 @@ class DlRun(
         live.incrementAndGet()
         try {
             while (!stop && !changed && fatal == 0) {
-                val seg = if (conn != null) t.segs.first() else claim() ?: break
+                // 2.1.0: when there is nothing to take right now, wait and look again instead of leaving, so this
+                // connection can still help with the end of the file once a range is free or big enough to share.
+                val seg: Seg = if (conn != null) t.segs.first() else claim()
+                    ?: if (t.segs.all { it.finished } || !t.ranges || t.total < 0) break else { sleep(250); continue }
                 val before = seg.pos
                 var quit = false
                 try {
@@ -374,6 +413,7 @@ class DlRun(
             val range = "bytes=${seg.pos}-" + if (seg.end == Long.MAX_VALUE) "" else "${seg.end}"
             connect(t.finalUrl.ifBlank { t.url }, range, validator())
         }
+        seg.conn = c; seg.moved = System.nanoTime()
         var eof = false
         try {
             if (given == null) {
@@ -408,6 +448,7 @@ class DlRun(
             }
             return false
         } finally {
+            seg.conn = null; seg.moved = 0L
             open.remove(c)
             // a fully read answer goes back to the pool and is reused; a cut one is closed
             // (a range that was split, or a cut answer, is closed at once so no extra bytes are pulled in)
@@ -424,6 +465,7 @@ class DlRun(
             while (!stop && !changed && fatal == 0) {
                 val n = input.read(arr, batch.position(), minOf(READ, batch.remaining()))
                 if (n < 0) { eof = true; break }
+                if (n > 0) seg.moved = System.nanoTime()
                 batch.position(batch.position() + n)
                 if (batch.remaining() < READ / 4 && !flush(batch, seg)) break
             }
@@ -476,7 +518,7 @@ class DlRun(
             val c = (u.openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 connectTimeout = 15_000
-                readTimeout = 30_000
+                readTimeout = 10_000
                 useCaches = false
                 // no gzip: byte ranges and sizes must match the real file
                 setRequestProperty("Accept-Encoding", "identity")
@@ -501,7 +543,7 @@ class DlRun(
     }
 
     companion object {
-        private const val READ = 64 * 1024
+        private const val READ = 128 * 1024
         private const val BATCH = 512 * 1024
         private val REDIRECTS = setOf(301, 302, 303, 307, 308)
         fun isDiskFull(e: IOException): Boolean = (e.message ?: "").let { it.contains("ENOSPC") || it.contains("No space", true) }

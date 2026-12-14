@@ -21,6 +21,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.provider.MediaStore
 import android.util.AtomicFile
@@ -172,9 +173,14 @@ object DlEngine {
     }
 
     private fun launch(t: DlTask) {
-        val run = DlRun(t, partFile(t),
+        // 2.1.0: on Android 10 and newer a new download is written straight into its place in Downloads,
+        // so there is nothing to copy when it reaches 100% (a 1 GB file used to sit at 100% for minutes).
+        if (Build.VERSION.SDK_INT >= 29 && !t.direct && t.segs.isEmpty() && t.uri.isBlank()) t.direct = true
+        val part = partFile(t)
+        val run = DlRun(t, part,
             cookieFor = { u -> if (webReady) runCatching { android.webkit.CookieManager.getInstance().getCookie(u) }.getOrNull() else null },
-            onTick = { DlService.tick(app) }, onSave = { save() })
+            onTick = { DlService.tick(app) }, onSave = { save() },
+            sink = { if (t.direct) directChannel(t) else { part.parentFile?.mkdirs(); java.io.RandomAccessFile(part, "rw").channel } })
         synchronized(this) { runs[t.id] = run }
         Thread({ finish(t, run, run.execute()) }, "dl-${t.id}").apply { priority = Thread.NORM_PRIORITY - 1; start() }
     }
@@ -218,8 +224,53 @@ object DlEngine {
         kick()
     }
 
+    /** 2.1.0: a hidden (pending) entry in Downloads that the download writes into directly. */
+    private fun newDirectEntry(t: DlTask): Uri? {
+        val type = DlName.typeOf(t.name, t.mime).ifBlank { "application/octet-stream" }
+        val v = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, t.name)
+            put(MediaStore.Downloads.MIME_TYPE, type)
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            put(MediaStore.Downloads.IS_PENDING, 1)
+            if (t.url.isNotBlank()) put(MediaStore.Downloads.DOWNLOAD_URI, t.url)
+        }
+        return runCatching { app.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v) }.getOrNull()
+    }
+
+    /** 2.1.0: opens the download's own file in Downloads for writing at any position. A missing entry starts the download over. */
+    private fun directChannel(t: DlTask): java.nio.channels.FileChannel {
+        val cr = app.contentResolver
+        fun open(u: Uri) = cr.openFileDescriptor(u, "rw")?.let { ParcelFileDescriptor.AutoCloseOutputStream(it).channel }
+        if (t.uri.startsWith("content://media")) {
+            runCatching { open(Uri.parse(t.uri)) }.getOrNull()?.let { return it }
+            // the entry is gone (deleted, or cleaned up by the phone): start this file again
+            t.segs.clear(); t.saved = null; t.probed = false
+        }
+        val u = newDirectEntry(t)
+        if (u == null) {
+            // Downloads can't be written right now: fall back to the old way (.part file, copied at the end)
+            t.direct = false; t.uri = ""
+            val part = partFile(t); part.parentFile?.mkdirs()
+            return java.io.RandomAccessFile(part, "rw").channel
+        }
+        t.uri = u.toString()
+        runCatching { cr.query(u, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0)?.let { t.name = it } } }
+        save()
+        return open(u) ?: throw java.io.IOException("can't open the file in Downloads")
+    }
+
+    /** 2.1.0: the file is already in Downloads; just make it visible. Instant, whatever the size. */
+    private fun publishDirect(t: DlTask): Boolean = runCatching {
+        val u = Uri.parse(t.uri)
+        val cr = app.contentResolver
+        cr.update(u, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+        runCatching { cr.query(u, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0)?.let { t.name = it } } }
+        true
+    }.getOrDefault(false)
+
     /** Moves the finished file into the phone's Downloads folder. */
     private fun publish(t: DlTask): Boolean {
+        if (t.direct && t.uri.startsWith("content://media") && Build.VERSION.SDK_INT >= 29) return publishDirect(t)
         val part = partFile(t)
         if (!part.exists()) return false
         val type = DlName.typeOf(t.name, t.mime).ifBlank { "application/octet-stream" }
